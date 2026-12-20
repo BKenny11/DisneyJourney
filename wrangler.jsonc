@@ -1,0 +1,25 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "magic-ledger",
+  "main": "src/worker.js",
+  "compatibility_date": "2025-09-01",
+  "workers_dev": true,
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    "run_worker_first": true
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "magic-ledger",
+      "database_id": "809522b0-501d-40ee-8815-f1592aea12d7",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "vars": {
+    "ALLOWED_EMAIL": "bkishere11@gmail.com",
+    "ACCESS_TEAM_DOMAIN": "late-salad-ae42.cloudflareaccess.com",
+    "ACCESS_AUD": "40afa598c2ee641a341092fba3b222c8b30b70fb0ee80f496e9774c7df8938a0"
+  }
+}

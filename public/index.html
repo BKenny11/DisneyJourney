@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex, nofollow">
+<meta name="theme-color" content="#1e5bd6">
+<title>Magic Ledger</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%232563eb'/%3E%3Cpath d='M32 10l5.5 14.5L52 30l-14.5 5.5L32 50l-5.5-14.5L12 30l14.5-5.5z' fill='white'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header class="top">
+  <div class="top-in">
+    <a class="brand" href="#/" aria-label="Magic Ledger home">
+      <svg viewBox="0 0 64 64" width="30" height="30" aria-hidden="true"><rect width="64" height="64" rx="14" fill="#2563eb"/><path d="M32 10l5.5 14.5L52 30l-14.5 5.5L32 50l-5.5-14.5L12 30l14.5-5.5z" fill="#fff"/></svg>
+      <span>Magic Ledger</span>
+    </a>
+    <nav id="nav" aria-label="Sections">
+      <a href="#/" data-nav="home">Overview</a>
+      <a href="#/explore" data-nav="explore">Explore</a>
+      <a href="#/ratings" data-nav="ratings">My Ratings</a>
+    </nav>
+    <div class="search"><input id="q" type="search" placeholder="Search everything…" autocomplete="off" aria-label="Search all rides, restaurants, hotels and ships"></div>
+    <span id="sync" class="sync" role="status" aria-live="polite"></span>
+  </div>
+</header>
+<main id="app" tabindex="-1"><p class="loading">Loading your ledger…</p></main>
+<dialog id="dlg" aria-labelledby="dlg-title"></dialog>
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
+<script src="/app.js"></script>
+</body>
+</html>
