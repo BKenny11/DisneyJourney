@@ -1,6 +1,6 @@
 // Magic Ledger – Cloudflare Worker.
 // Everything (static files and API) is gated behind Cloudflare Access:
-// requests must carry a valid Access JWT for ALLOWED_EMAIL, or they get a 403.
+// requests must carry a valid Access JWT for one of the comma-separated ALLOWED_EMAIL addresses, or they get a 403.
 
 const TYPES = new Set(["R", "D", "S", "H", "C", "X"]);
 const json = (data, status = 200) =>
@@ -29,8 +29,9 @@ async function getKeys(env) {
 
 async function verifyAccess(request, env) {
   // Local development only (set in .dev.vars, never in production).
-  if (env.DEV_BYPASS === "1") return { email: env.ALLOWED_EMAIL };
-  if (!env.ACCESS_TEAM_DOMAIN || !env.ACCESS_AUD || !env.ALLOWED_EMAIL) return null; // fail closed
+  if (env.DEV_BYPASS === "1") return { email: "dev" };
+  const allowed = String(env.ALLOWED_EMAIL || "").split(",").map((e) => e.trim().toLowerCase()).filter(Boolean);
+  if (!env.ACCESS_TEAM_DOMAIN || !env.ACCESS_AUD || !allowed.length) return null; // fail closed
   const token = request.headers.get("Cf-Access-Jwt-Assertion");
   if (!token) return null;
   const parts = token.split(".");
@@ -53,7 +54,7 @@ async function verifyAccess(request, env) {
     if (payload.iss !== `https://${env.ACCESS_TEAM_DOMAIN}`) return null;
     if (!payload.exp || payload.exp < now) return null;
     if (payload.nbf && payload.nbf > now + 60) return null;
-    if (!payload.email || payload.email.toLowerCase() !== env.ALLOWED_EMAIL.toLowerCase()) return null;
+    if (!payload.email || !allowed.includes(payload.email.toLowerCase())) return null;
     return { email: payload.email };
   } catch {
     return null;

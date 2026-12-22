@@ -18,7 +18,7 @@
     }
   ],
   "vars": {
-    "ALLOWED_EMAIL": "bkishere11@gmail.com",
+    "ALLOWED_EMAIL": "bkishere11@gmail.com,bwk8958@rit.edu",
     "ACCESS_TEAM_DOMAIN": "late-salad-ae42.cloudflareaccess.com",
     "ACCESS_AUD": "40afa598c2ee641a341092fba3b222c8b30b70fb0ee80f496e9774c7df8938a0"
   }
