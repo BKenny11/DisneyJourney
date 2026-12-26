@@ -23,13 +23,25 @@ const IDX = { dest: {}, park: {}, area: {}, item: {} };
 const UI = { type: "all", status: "all", edit: false, showHidden: false };
 
 // ---------- API + sync ----------
+// The last known data and any unsaved changes are also kept on the device, so the
+// home screen app opens straight away and nothing is lost if iOS closes it.
+const store = {
+  get(k) { try { return JSON.parse(localStorage.getItem(k)); } catch { return null; } },
+  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch { /* storage full or blocked */ } },
+};
+const LS_STATE = "ledger:state", LS_PENDING = "ledger:pending";
 const pending = new Map();      // item_id -> entry snapshot waiting to be saved
-let flushing = false, failCount = 0;
+const touched = new Set();      // item ids edited while a refresh is in flight
+let flushing = false, failCount = 0, retryT = null, refreshing = false, mutations = 0;
+
+const saveLocal = () => store.set(LS_STATE, { entries: ST.entries, custom: ST.custom, hidden: [...ST.hidden] });
+const savePending = () => store.set(LS_PENDING, [...pending]);
+const showSignin = (on) => { $("signin").hidden = !on; };
 
 function setSync(text, err) {
   const el = $("sync");
   el.textContent = text;
-  el.className = "sync" + (err ? " err" : "");
+  el.className = "sync glass" + (err ? " err" : "");
 }
 async function http(method, url, body) {
   const res = await fetch(url, {
@@ -37,34 +49,72 @@ async function http(method, url, body) {
     headers: body ? { "content-type": "application/json" } : undefined,
     body: body ? JSON.stringify(body) : undefined,
     credentials: "same-origin",
+    redirect: "manual", // an expired Cloudflare login answers with a redirect
   });
-  if (res.status === 403 || res.redirected) throw new Error("auth");
+  if (res.type === "opaqueredirect" || res.status === 401 || res.status === 403) throw new Error("auth");
   if (!res.ok) throw new Error("http " + res.status);
   return res.json();
 }
 async function flush() {
-  if (flushing) return;
+  if (flushing || !pending.size) return;
   flushing = true;
+  clearTimeout(retryT);
   setSync("Saving…");
   while (pending.size) {
     const [id, entry] = pending.entries().next().value;
     try {
       await http("PUT", "/api/entry/" + encodeURIComponent(id), entry);
-      if (pending.get(id) === entry) pending.delete(id);
       failCount = 0;
     } catch (e) {
-      failCount++;
-      setSync(e.message === "auth" ? "Signed out – reload" : "Offline – retrying", true);
-      flushing = false;
-      setTimeout(flush, Math.min(15000, 1500 * failCount));
-      return;
+      if (e.message === "auth") { flushing = false; setSync(""); showSignin(true); return; }
+      if (!/^http 4(?!29)/.test(e.message)) { // offline or server trouble: keep it and retry
+        failCount++;
+        flushing = false;
+        setSync("Offline, will retry", true);
+        retryT = setTimeout(flush, Math.min(15000, 1500 * failCount));
+        return;
+      }
+      toast("One change couldn't be saved");
     }
+    if (pending.get(id) === entry) { pending.delete(id); savePending(); }
   }
   flushing = false;
   setSync("Saved ✓");
   setTimeout(() => { if (!pending.size) setSync(""); }, 1800);
 }
-window.addEventListener("beforeunload", (e) => { if (pending.size) { e.preventDefault(); e.returnValue = ""; } });
+
+let shown = false;
+function applyState(state) {
+  const next = JSON.stringify([state.entries, state.custom, [...state.hidden]]);
+  const same = shown && next === JSON.stringify([ST.entries, ST.custom, [...ST.hidden]]);
+  ST = { entries: state.entries, custom: state.custom, hidden: new Set(state.hidden) };
+  if (same) return;
+  buildIndex();
+  if (shown && document.activeElement && document.activeElement.closest("form.add")) return; // don't wipe typing
+  render();
+  shown = true;
+}
+async function refresh() {
+  if (refreshing || !CAT) return;
+  refreshing = true;
+  try {
+    await flush();
+    touched.clear();
+    const unsaved = [...pending.keys()], before = mutations;
+    const state = await http("GET", "/api/state");
+    showSignin(false);
+    if (before !== mutations) return; // something was added or hidden meanwhile; next refresh gets it
+    for (const id of new Set([...unsaved, ...touched, ...pending.keys()])) {
+      if (ST.entries[id]) state.entries[id] = ST.entries[id]; else delete state.entries[id];
+    }
+    applyState(state);
+    saveLocal();
+    if (!pending.size && $("sync").textContent.startsWith("Offline")) setSync("");
+  } finally { refreshing = false; }
+}
+function refreshQuietly() {
+  refresh().catch((e) => { if (e.message === "auth") showSignin(true); else setSync("Offline", true); });
+}
 
 function getEntry(id) {
   return ST.entries[id] || { done: false, rating: null, again: null, date: null, notes: null };
@@ -74,6 +124,9 @@ function setEntry(id, patch) {
   const empty = !e.done && !e.rating && !e.again && !e.date && !(e.notes && e.notes.trim());
   if (empty) delete ST.entries[id]; else ST.entries[id] = e;
   pending.set(id, { ...e });
+  touched.add(id);
+  saveLocal();
+  savePending();
   flush();
 }
 
@@ -127,33 +180,30 @@ function row(i, { showCrumb = false } = {}) {
   if (e.date) meta += `<span class="date">${fmtDate(e.date)}</span>`;
   if (e.notes) meta += `<span class="note-i" title="Has notes">📝</span>`;
   let edit = "";
-  if (UI.edit) {
-    edit = hid ? `<button class="chip ghost" data-a="unhide" data-id="${esc(i.id)}">Restore</button>`
-      : i.custom ? `<button class="chip ghost" data-a="delcustom" data-id="${esc(i.id)}">Delete</button>`
-      : `<button class="chip ghost" data-a="hide" data-id="${esc(i.id)}">Hide</button>`;
-  } else if (hid) edit = `<button class="chip ghost" data-a="unhide" data-id="${esc(i.id)}">Restore</button>`;
+  if (hid) edit = `<button class="chip ghost" data-a="unhide" data-id="${esc(i.id)}">Restore</button>`;
+  else if (UI.edit) edit = i.custom
+    ? `<button class="chip ghost" data-a="delcustom" data-id="${esc(i.id)}">Delete</button>`
+    : `<button class="chip ghost" data-a="hide" data-id="${esc(i.id)}">Hide</button>`;
   return `<div class="row ${e.done ? "on" : ""} ${hid ? "hid" : ""}">
     <button class="cb" data-a="tog" data-id="${esc(i.id)}" role="checkbox" aria-checked="${!!e.done}" aria-label="${esc(i.n)}: ${esc(t.verb)}">${e.done ? "✓" : ""}</button>
-    <button class="nm" data-a="open" data-id="${esc(i.id)}"><span class="t" title="${t.one}">${t.icon}</span><span class="name">${esc(i.n)}${showCrumb ? `<br><small>${esc(crumb(i))}</small>` : ""}</span></button>
-    <span class="meta">${meta}${edit}</span></div>`;
+    <button class="nm" data-a="open" data-id="${esc(i.id)}"><span class="t" title="${t.one}">${t.icon}</span><span class="tx"><span class="name">${esc(i.n)}</span>${showCrumb ? `<small>${esc(crumb(i))}</small>` : ""}${meta ? `<span class="meta">${meta}</span>` : ""}</span></button>${edit}</div>`;
 }
-const crumbs = (...parts) => `<div class="crumbs">${parts.map((p, n) => p.href ? `<a href="${p.href}">${esc(p.t)}</a>` : `<span>${esc(p.t)}</span>`).join(" › ")}</div>`;
 
 // ---------- pages ----------
 function pageHome() {
   const items = allItems(), c = count(items);
   const per = TYPE_ORDER.map((t) => [t, count(items.filter((i) => i.t === t))]).filter(([, x]) => x.total);
   const rated = items.filter((i) => getEntry(i.id).rating).sort((a, b) => getEntry(b.id).rating - getEntry(a.id).rating || a.n.localeCompare(b.n));
-  const avg = rated.length ? (rated.reduce((s, i) => s + getEntry(i.id).rating, 0) / rated.length).toFixed(1) : "–";
-  let h = `<div class="card hero">${ring(c.pct, "lg")}<div><h1>Your Disney journey</h1><p><b>${c.done}</b> of ${c.total} rides, restaurants, shows, hotels and ships checked off.</p><p>${rated.length} rated · average ${avg}★</p></div></div>`;
-  h += `<div class="stats">` + per.map(([t, x]) => `<div class="card stat"><small>${TYPES[t].icon} ${TYPES[t].label}</small><div class="n">${x.done}<small> / ${x.total}</small></div>${bar(x.pct)}</div>`).join("") + `</div>`;
+  const avg = rated.length ? (rated.reduce((s, i) => s + getEntry(i.id).rating, 0) / rated.length).toFixed(1) : "";
+  let h = `<div class="ph"><h1>Your journey</h1></div><div class="card hero">${ring(c.pct, "lg")}<div><p><b>${c.done}</b> of ${c.total} checked off</p><p>${rated.length ? `${rated.length} rated, average ${avg}★` : "Nothing rated yet"}</p></div></div>`;
+  h += `<div class="card stats">` + per.map(([t, x]) => `<div class="stat"><small>${TYPES[t].icon} ${TYPES[t].label}</small><div class="n">${x.done}<small>/${x.total}</small></div>${bar(x.pct)}</div>`).join("") + `</div>`;
   h += `<div class="sec-h"><h2>Destinations</h2><a href="#/explore">See all</a></div><div class="grid">` +
     CAT.destinations.map((d) => tile(`#/d/${d.id}`, d.emoji, d.name, itemsOfDest(d))).join("") + `</div>`;
   if (rated.length) {
     h += `<div class="sec-h"><h2>Top rated</h2><a href="#/ratings">All ratings</a></div><div class="card area">` +
       rated.slice(0, 8).map((i) => row(i, { showCrumb: true })).join("") + `</div>`;
   }
-  h += `<p class="mut" style="margin-top:28px"><a href="/api/export">Download a backup</a> of your data (JSON).</p>`;
+  h += `<p class="backup"><a href="/api/export" download="magic-ledger-backup.json">Download a backup</a> of your data</p>`;
   return h;
 }
 
@@ -166,8 +216,7 @@ function pageDest(id) {
   const d = IDX.dest[id];
   if (!d) return notFound();
   const c = count(itemsOfDest(d));
-  let h = crumbs({ t: "Explore", href: "#/explore" }, { t: d.name });
-  h += `<div class="ph"><span class="em">${d.emoji}</span><div class="tx"><h1>${esc(d.name)}</h1><small>${c.done} of ${c.total} done</small></div>${ring(c.pct)}</div>`;
+  let h = `<div class="ph"><span class="em">${d.emoji}</span><div class="tx"><h1>${esc(d.name)}</h1><small>${c.done} of ${c.total} done</small></div>${ring(c.pct)}</div>`;
   for (const kind of ["park", "cruise", "stays"]) {
     const ps = d.parks.filter((p) => p.kind === kind);
     if (!ps.length) continue;
@@ -191,25 +240,24 @@ function pagePark(id) {
     if (UI.status === "fav" && !(e.again === "y" || (e.rating || 0) >= 4)) return false;
     return true;
   };
-  let h = crumbs({ t: "Explore", href: "#/explore" }, { t: p.dest.name, href: `#/d/${p.dest.id}` }, { t: p.name });
-  h += `<div class="ph"><span class="em">${p.emoji}</span><div class="tx"><h1>${esc(p.name)} ${c.pct === 100 && c.total ? "🎉" : ""}</h1><small>${c.done} of ${c.total} done</small></div>${ring(c.pct)}</div>`;
-  const chip = (on, a, v, l) => `<button class="chip ${on ? "on" : ""}" data-a="${a}" data-v="${v}">${l}</button>`;
-  h += `<div class="chips">` + chip(UI.type === "all", "ftype", "all", "All types") +
+  let h = `<div class="ph"><span class="em">${p.emoji}</span><div class="tx"><h1>${esc(p.name)} ${c.pct === 100 && c.total ? "🎉" : ""}</h1><small>${esc(p.dest.name)}<br>${c.done} of ${c.total} done</small></div>${ring(c.pct)}</div>`;
+  const chip = (on, a, v, l) => `<button class="chip ${on ? "on" : ""}" data-a="${a}" data-v="${v}" aria-pressed="${on}">${l}</button>`;
+  h += `<div class="chips scroll">` + chip(UI.type === "all", "ftype", "all", "All types") +
     types.map((t) => chip(UI.type === t, "ftype", t, `${TYPES[t].icon} ${TYPES[t].label} ${count(all.filter((i) => i.t === t)).done}/${all.filter((i) => i.t === t).length}`)).join("") + `</div>`;
-  h += `<div class="chips">` + [["all", "Everything"], ["done", "✓ Done"], ["todo", "Not yet"], ["fav", "★ Favorites"]].map(([v, l]) => chip(UI.status === v, "fstat", v, l)).join("") +
-    `<span style="flex:1"></span>` + `<button class="chip ${UI.edit ? "on" : ""}" data-a="edit">${UI.edit ? "Done editing" : "✎ Edit list"}</button>` +
-    (hiddenCount ? `<button class="chip ghost" data-a="showhidden">${UI.showHidden ? "Hide" : "Show"} ${hiddenCount} hidden</button>` : "") + `</div>`;
-  let shown = 0;
+  h += `<div class="segctl" role="group" aria-label="Show">` + [["all", "All"], ["done", "Done"], ["todo", "Not yet"], ["fav", "Favorites"]].map(([v, l]) => `<button class="${UI.status === v ? "on" : ""}" data-a="fstat" data-v="${v}" aria-pressed="${UI.status === v}">${l}</button>`).join("") + `</div>`;
+  h += `<div class="tools">` + (hiddenCount ? `<button class="chip ghost" data-a="showhidden">${UI.showHidden ? "Hide" : "Show"} ${hiddenCount} hidden</button>` : "") +
+    `<button class="chip ${UI.edit ? "on" : ""}" data-a="edit">${UI.edit ? "Done editing" : "Edit list"}</button></div>`;
+  let matches = 0;
   for (const a of p.areas) {
     const list = (UI.showHidden || UI.edit ? a.items : a.items.filter(visible)).filter((i) => keep(i) || ST.hidden.has(i.id) && UI.showHidden);
     if (!list.length && !UI.edit) continue;
-    shown += list.length;
+    matches += list.length;
     const ac = count(itemsOfArea(a));
-    h += `<section class="card area"><h3><span>${esc(a.name)}</span><small>${ac.done}/${ac.total}</small></h3>${list.map((i) => row(i)).join("")}`;
-    if (UI.edit) h += `<form class="add" data-a="addform" data-area="${esc(a.id)}"><select name="t" aria-label="Type">${TYPE_ORDER.map((t) => `<option value="${t}" ${t === (UI.type !== "all" ? UI.type : "R") ? "selected" : ""}>${TYPES[t].icon} ${TYPES[t].one}</option>`).join("")}</select><input name="n" placeholder="Add an item to ${esc(a.name)}…" maxlength="200" aria-label="New item name"><button class="btn" type="submit">Add</button></form>`;
-    h += `</section>`;
+    h += `<section><h3 class="group-h"><span>${esc(a.name)}</span><small>${ac.done}/${ac.total}</small></h3><div class="card area">${list.map((i) => row(i)).join("")}`;
+    if (UI.edit) h += `<form class="add" data-a="addform" data-area="${esc(a.id)}"><select name="t" aria-label="Type">${TYPE_ORDER.map((t) => `<option value="${t}" ${t === (UI.type !== "all" ? UI.type : "R") ? "selected" : ""}>${TYPES[t].icon} ${TYPES[t].one}</option>`).join("")}</select><input name="n" placeholder="Add to ${esc(a.name)}" maxlength="200" aria-label="New item name"><button class="btn" type="submit">Add</button></form>`;
+    h += `</div></section>`;
   }
-  if (!shown && !UI.edit) h += `<div class="card empty">Nothing matches these filters.</div>`;
+  if (!matches && !UI.edit) h += `<div class="card empty">Nothing matches these filters.</div>`;
   return h;
 }
 
@@ -240,26 +288,38 @@ function pageSearch(q) {
 const notFound = () => `<div class="card empty">That page doesn't exist. <a href="#/">Go home</a></div>`;
 
 // ---------- router ----------
+const TABS = ["home", "explore", "ratings"];
 function route() {
   const [, kind, arg] = (location.hash || "#/").match(/^#\/([^/]*)\/?(.*)$/) || [];
   const a = decodeURIComponent(arg || "");
-  let h, nav = "home";
+  let h, nav = "home", back = null;
   if (!kind) h = pageHome();
   else if (kind === "explore") { h = pageExplore(); nav = "explore"; }
-  else if (kind === "d") { h = pageDest(a); nav = "explore"; }
-  else if (kind === "p") { h = pagePark(a); nav = "explore"; }
+  else if (kind === "d") { h = pageDest(a); nav = "explore"; back = "#/explore"; }
+  else if (kind === "p") { h = pagePark(a); nav = "explore"; back = IDX.park[a] ? `#/d/${IDX.park[a].dest.id}` : "#/explore"; }
   else if (kind === "ratings") { h = pageRatings(); nav = "ratings"; }
   else if (kind === "s") { h = pageSearch(a); nav = ""; }
   else h = notFound();
-  document.querySelectorAll("#nav a").forEach((el) => el.classList.toggle("on", el.dataset.nav === nav));
+  document.querySelectorAll("#nav a").forEach((el) => {
+    const on = el.dataset.nav === nav;
+    el.classList.toggle("on", on);
+    if (on) el.setAttribute("aria-current", "page"); else el.removeAttribute("aria-current");
+  });
+  if (nav) $("nav").dataset.i = TABS.indexOf(nav);
+  $("back").hidden = !back;
+  if (back) $("back").href = back;
+  document.body.classList.toggle("has-back", !!back);
+  document.body.classList.toggle("searching", kind === "s");
+  if (kind === "s") { if (document.activeElement !== $("q")) $("q").value = a; } else $("q").value = "";
   return h;
 }
 let lastPath = "";
 function render() {
+  if (!CAT) return;
   const y = scrollY, path = location.hash;
   $("app").innerHTML = route();
   if (path !== lastPath) { scrollTo(0, 0); lastPath = path; } else scrollTo(0, y);
-  if (document.getElementById("dlg").open) fillDialog();
+  if ($("dlg").open) fillDialog();
 }
 window.addEventListener("hashchange", () => { UI.edit = false; UI.showHidden = false; UI.type = "all"; UI.status = "all"; render(); });
 
@@ -273,7 +333,9 @@ function fillDialog() {
   const keepNotes = document.getElementById("d-notes");
   const typing = keepNotes && document.activeElement === keepNotes;
   if (typing) return; // don't clobber what's being typed
+  const scrolled = $("dlg").querySelector(".d-b")?.scrollTop || 0;
   $("dlg").innerHTML = `
+    <div class="grab" aria-hidden="true"></div>
     <div class="d-h"><span style="font-size:30px">${t.icon}</span><div class="tx"><h2 id="dlg-title">${esc(i.n)}</h2><small>${esc(crumb(i))}</small></div><button class="d-x" data-a="close" aria-label="Close">×</button></div>
     <div class="d-b">
       <button class="big-cb ${e.done ? "on" : ""}" data-a="tog" data-id="${esc(i.id)}" role="checkbox" aria-checked="${!!e.done}"><span class="cb">${e.done ? "✓" : ""}</span>${esc(t.verb)}</button>
@@ -283,6 +345,7 @@ function fillDialog() {
       <div class="fld"><label for="d-notes">Notes</label><textarea id="d-notes" maxlength="4000" placeholder="Memories, tips, what you ordered…">${esc(e.notes || "")}</textarea></div>
     </div>
     <div class="d-f">${i.custom ? `<button class="btn danger" data-a="delcustom" data-id="${esc(i.id)}">Delete item</button>` : ST.hidden.has(i.id) ? `<button class="btn sec" data-a="unhide" data-id="${esc(i.id)}">Restore to list</button>` : `<button class="btn sec" data-a="hide" data-id="${esc(i.id)}">Hide from list</button>`}<button class="btn" data-a="close">Done</button></div>`;
+  $("dlg").querySelector(".d-b").scrollTop = scrolled;
 }
 $("dlg").addEventListener("click", (ev) => { if (ev.target === $("dlg")) $("dlg").close(); });
 $("dlg").addEventListener("input", (ev) => {
@@ -301,6 +364,7 @@ document.addEventListener("click", async (ev) => {
   const b = ev.target.closest("[data-a]");
   if (!b || b.tagName === "FORM") return;
   const a = b.dataset.a, id = b.dataset.id || dlgId;
+  if (!a || a === "addform") return;
   if (a === "tog") { setEntry(id, { done: !getEntry(id).done }); }
   else if (a === "open") { openItem(id); return; }
   else if (a === "close") { $("dlg").close(); return; }
@@ -310,13 +374,15 @@ document.addEventListener("click", async (ev) => {
   else if (a === "fstat") UI.status = b.dataset.v;
   else if (a === "edit") UI.edit = !UI.edit;
   else if (a === "showhidden") UI.showHidden = !UI.showHidden;
-  else if (a === "hide") { try { ST.hidden.add(id); await http("PUT", "/api/hidden/" + encodeURIComponent(id)); toast("Hidden – you can restore it from the park page"); } catch { ST.hidden.delete(id); toast("Couldn't hide that item"); } }
-  else if (a === "unhide") { try { ST.hidden.delete(id); await http("DELETE", "/api/hidden/" + encodeURIComponent(id)); } catch { ST.hidden.add(id); toast("Couldn't restore that item"); } }
+  else if (a === "hide") { mutations++; try { ST.hidden.add(id); await http("PUT", "/api/hidden/" + encodeURIComponent(id)); toast("Hidden – you can restore it from the park page"); } catch { ST.hidden.delete(id); toast("Couldn't hide that item"); } }
+  else if (a === "unhide") { mutations++; try { ST.hidden.delete(id); await http("DELETE", "/api/hidden/" + encodeURIComponent(id)); } catch { ST.hidden.add(id); toast("Couldn't restore that item"); } }
   else if (a === "delcustom") {
     if (!confirm("Delete this item and its check mark, rating and notes?")) return;
-    try { await http("DELETE", "/api/custom/" + encodeURIComponent(id)); ST.custom = ST.custom.filter((c) => c.id !== id); delete ST.entries[id]; buildIndex(); $("dlg").open && $("dlg").close(); }
+    mutations++;
+    try { await http("DELETE", "/api/custom/" + encodeURIComponent(id)); ST.custom = ST.custom.filter((c) => c.id !== id); delete ST.entries[id]; pending.delete(id); savePending(); buildIndex(); $("dlg").open && $("dlg").close(); }
     catch { toast("Couldn't delete that item"); }
   }
+  saveLocal();
   render();
 });
 
@@ -328,31 +394,50 @@ document.addEventListener("submit", async (ev) => {
   if (!name) return;
   try {
     const c = await http("POST", "/api/custom", { area_id: f.dataset.area, t: f.t.value, name });
-    ST.custom.push(c); buildIndex(); render();
+    mutations++; ST.custom.push(c); saveLocal(); buildIndex(); render();
   } catch { toast("Couldn't add that item"); }
 });
 
 let searchPrev = "#/";
-$("q").addEventListener("input", (ev) => {
-  const v = ev.target.value;
-  if (v.trim()) { if (!location.hash.startsWith("#/s/")) searchPrev = location.hash || "#/"; history.replaceState(null, "", "#/s/" + encodeURIComponent(v)); render(); }
-  else { history.replaceState(null, "", searchPrev); render(); }
-});
-$("q").addEventListener("keydown", (ev) => { if (ev.key === "Escape") { ev.target.value = ""; ev.target.dispatchEvent(new Event("input")); ev.target.blur(); } });
-document.addEventListener("keydown", (ev) => { if (ev.key === "/" && !/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName) && !$("dlg").open) { ev.preventDefault(); $("q").focus(); } });
+function openSearch() {
+  if (!location.hash.startsWith("#/s/")) searchPrev = location.hash || "#/";
+  document.body.classList.add("searching"); // show the field first so iOS opens the keyboard
+  $("q").focus();
+  history.replaceState(null, "", "#/s/");
+  render();
+}
+function closeSearch() {
+  $("q").value = "";
+  $("q").blur();
+  history.replaceState(null, "", searchPrev);
+  render();
+}
+$("searchbtn").addEventListener("click", openSearch);
+$("qcancel").addEventListener("click", closeSearch);
+$("q").addEventListener("input", (ev) => { history.replaceState(null, "", "#/s/" + encodeURIComponent(ev.target.value)); render(); });
+$("q").addEventListener("keydown", (ev) => { if (ev.key === "Escape") closeSearch(); else if (ev.key === "Enter") ev.target.blur(); });
+document.addEventListener("keydown", (ev) => { if (ev.key === "/" && !/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName) && !$("dlg").open) { ev.preventDefault(); openSearch(); } });
+
+$("signin").querySelector("button").addEventListener("click", () => location.assign("/?signin=1"));
+window.addEventListener("scroll", () => document.body.classList.toggle("scrolled", scrollY > 8), { passive: true });
+window.addEventListener("online", refreshQuietly);
+document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") refreshQuietly(); });
 
 // ---------- boot ----------
 (async function init() {
+  if (location.search) history.replaceState(null, "", location.pathname + location.hash);
+  if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(() => {});
+  for (const [id, entry] of store.get(LS_PENDING) || []) pending.set(id, entry);
   try {
-    const [cat, state] = await Promise.all([
-      fetch("/catalog.json").then((r) => { if (!r.ok) throw new Error("catalog"); return r.json(); }),
-      http("GET", "/api/state"),
-    ]);
-    CAT = cat;
-    ST = { entries: state.entries, custom: state.custom, hidden: new Set(state.hidden) };
-    buildIndex();
-    render();
+    const res = await fetch("/catalog.json");
+    if (!res.ok) throw new Error("catalog");
+    CAT = await res.json();
+    const cached = store.get(LS_STATE);
+    if (cached) applyState(cached); // show the last known data at once
+    await refresh();
   } catch (e) {
-    $("app").innerHTML = `<div class="card empty"><h2>Couldn't load your ledger</h2><p>${e.message === "auth" ? "You're not signed in, or this account isn't allowed." : "Check your connection and try again."}</p><button class="btn" onclick="location.reload()">Reload</button></div>`;
+    if (e.message === "auth") showSignin(true);
+    if (shown) { if (e.message !== "auth") setSync("Offline", true); return; }
+    $("app").innerHTML = `<div class="card empty"><h2>Couldn't load your ledger</h2><p>${e.message === "auth" ? "Sign in again to see your data." : "Check your connection and try again."}</p><button class="btn" onclick="location.reload()">Reload</button></div>`;
   }
 })();
